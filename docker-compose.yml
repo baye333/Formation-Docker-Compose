@@ -1,0 +1,125 @@
+# Nom du projet : préfixe utilisé par Compose pour regrouper ses ressources
+name: django-compose
+
+# ---------------------------------------------------------------------
+# Bloc réutilisable (ancre YAML) : la configuration commune aux 2 serveurs web.
+# "x-" indique à Compose d'ignorer ce bloc : ce n'est pas un service.
+# "&web" lui donne un nom, "*web" permet de le réutiliser plus bas.
+# ---------------------------------------------------------------------
+x-web: &web
+  build: ./web                  # construit l'image Django depuis le dossier ./web (Dockerfile)
+  # Nom de l'image construite : une seule image partagée par web1, web2 et migrate
+  image: bayelahad/django-compose-web:1.0
+  env_file: .env                # charge les variables (SECRET_KEY, mots de passe, REDIS_URL...)
+  restart: unless-stopped       # redémarre le conteneur après un crash ou un reboot de Docker
+  networks: [frontend, backend] # frontend : parler à Nginx / backend : parler à la base et à Redis
+  depends_on:
+    migrate:
+      condition: service_completed_successfully  # attend que les migrations soient terminées
+    redis:
+      condition: service_healthy                 # attend que Redis réponde au healthcheck
+
+services:
+  # -------------------------------------------------------------------
+  # NGINX : reverse proxy et load balancer.
+  # C'est le seul service exposé sur ta machine : tout le trafic passe par lui.
+  # -------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine    # image officielle, version légère (alpine)
+    container_name: django-nginx
+    ports:
+      - "8080:80"               # port de TA machine : port du conteneur
+    volumes:
+      # Notre configuration remplace celle par défaut de Nginx.
+      # ":ro" = lecture seule, le conteneur ne peut pas la modifier.
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:                 # démarre après les serveurs web (Nginx doit les trouver par leur nom)
+      - web1
+      - web2
+    networks: [frontend]        # Nginx ne voit que les serveurs web, jamais la base de données
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------
+  # SERVEURS WEB : deux copies identiques de l'application Django.
+  # "<<: *web" réutilise le bloc commun défini en haut du fichier.
+  # "container_name" donne le nom du conteneur dans "docker ps".
+  # "hostname" donne le nom affiché sur la page (web1 ou web2),
+  # ce qui permet de voir le load balancing en rechargeant la page.
+  # Nginx joint les serveurs par le nom du SERVICE (web1, web2), pas par container_name.
+  # -------------------------------------------------------------------
+  web1:
+    <<: *web
+    container_name: django-web1
+    hostname: web1
+  web2:
+    <<: *web
+    container_name: django-web2
+    hostname: web2
+
+  # -------------------------------------------------------------------
+  # MIGRATE : tâche unique qui crée les tables dans PostgreSQL, puis s'arrête.
+  # Elle évite que web1 et web2 lancent les migrations en même temps.
+  # -------------------------------------------------------------------
+  migrate:
+    build: ./web                # même image que les serveurs web
+    image: bayelahad/django-compose-web:1.0   # même nom d'image : une seule image pour les 3 services
+    container_name: django-migrate
+    command: python manage.py migrate --noinput   # remplace la commande par défaut (gunicorn)
+    env_file: .env
+    networks: [backend]         # n'a besoin de parler qu'à la base de données
+    restart: "no"               # ne jamais redémarrer : la tâche doit se terminer
+    depends_on:
+      db:
+        condition: service_healthy  # attend que PostgreSQL soit prêt à accepter des connexions
+
+  # -------------------------------------------------------------------
+  # POSTGRESQL : la base de données.
+  # -------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    container_name: django-postgres
+    env_file: .env              # POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD
+    volumes:
+      # Volume nommé : les données survivent à "docker compose down".
+      # Seul "docker compose down -v" les supprime.
+      - db-data:/var/lib/postgresql/data
+    networks: [backend]         # aucun port publié : la base n'est pas accessible de l'extérieur
+    restart: unless-stopped
+    healthcheck:                # permet à Compose de savoir quand PostgreSQL est vraiment prêt
+      # "$$" : Compose laisse passer un "$" au conteneur, qui lit alors sa propre variable
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s             # teste toutes les 5 secondes
+      timeout: 3s              # considère le test raté après 3 secondes
+      retries: 10              # après 10 échecs, le service est déclaré "unhealthy"
+
+  # -------------------------------------------------------------------
+  # REDIS : le cache (ici, le compteur de visites).
+  # -------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: django-redis
+    networks: [backend]         # comme la base, jamais exposé à l'extérieur
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]   # Redis répond "PONG" quand il est prêt
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+# ---------------------------------------------------------------------
+# VOLUMES : stockage géré par Docker, indépendant des conteneurs.
+# ---------------------------------------------------------------------
+volumes:
+  db-data:                      # données de PostgreSQL
+    name: django-compose-db-data   # nom exact du volume dans Docker
+
+# ---------------------------------------------------------------------
+# RÉSEAUX : deux réseaux séparés pour isoler les services.
+#   Navigateur -> Nginx -> [frontend] -> web1/web2 -> [backend] -> db / redis
+# Nginx n'a aucun accès direct à la base de données ou à Redis.
+# ---------------------------------------------------------------------
+networks:
+  frontend:                     # Nginx <-> serveurs web
+    name: django-compose-frontend
+  backend:                      # serveurs web <-> PostgreSQL / Redis (non exposé)
+    name: django-compose-backend
